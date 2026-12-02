@@ -56,6 +56,18 @@ CREATE TABLE IF NOT EXISTS withdrawal_inputs (
     PRIMARY KEY (withdrawal_id, utxo_id)
 );
 
+-- Delta storage note
+-- ------------------
+-- ``withdrawal_inputs`` only stores the inputs *introduced* by a version:
+-- version 1 stores its inputs as ``base``; a bump stores at most one row for
+-- the coin it tops up (``topup``).  The full input set of any version is the
+-- chain of its ancestors' rows, resolved in one recursive CTE (see
+-- ``WalletService._version_inputs``).  Coins topped up at version n therefore
+-- appear as ``topup`` at version n and as ``base`` from version n+1 on, while
+-- the per-bump on-disk increment stays constant regardless of how many coins
+-- the root already holds.  Pre-delta volumes are normalised to this layout on
+-- startup (see ``_migrate_delta_inputs``), so old SQLite files keep working.
+
 CREATE INDEX IF NOT EXISTS idx_withdrawal_inputs_utxo
     ON withdrawal_inputs (utxo_id);
 
@@ -121,6 +133,50 @@ class Store:
         with self._lock:
             self._conn.executescript(_SCHEMA)
             self._conn.execute("PRAGMA foreign_keys = ON")
+            self._migrate_delta_inputs()
+
+    def _migrate_delta_inputs(self) -> None:
+        """Normalise pre-delta volumes to per-version delta input rows.
+
+        Older releases copied *every* inherited input into each bump version,
+        so a coin appeared in ``withdrawal_inputs`` once per version of its
+        root.  The delta layout keeps only the row of the first version that
+        introduced each coin (the row whose stored role is authoritative for
+        the introduction: ``base`` for v1 inputs, ``topup`` for bump top-ups);
+        later duplicate rows are deleted.  ``PRAGMA user_version`` gates the
+        one-time migration so already-normalised volumes skip it; the deletion
+        is itself idempotent.  Runs inside its own transaction so an old volume
+        either migrates fully or not at all.
+        """
+        if self._conn.execute("PRAGMA user_version").fetchone()[0] >= 1:
+            return
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            self._conn.execute(
+                """
+                DELETE FROM withdrawal_inputs
+                 WHERE rowid NOT IN (
+                    SELECT wi.rowid
+                      FROM withdrawal_inputs wi
+                      JOIN withdrawals w ON w.id = wi.withdrawal_id
+                     WHERE wi.rowid = (
+                        SELECT wi2.rowid
+                          FROM withdrawal_inputs wi2
+                          JOIN withdrawals w2 ON w2.id = wi2.withdrawal_id
+                         WHERE w2.root_id = w.root_id
+                           AND wi2.utxo_id = wi.utxo_id
+                         ORDER BY w2.version
+                         LIMIT 1
+                     )
+                 )
+                """
+            )
+            self._conn.execute("PRAGMA user_version = 1")
+        except BaseException:
+            self._conn.execute("ROLLBACK")
+            raise
+        else:
+            self._conn.execute("COMMIT")
 
     def close(self) -> None:
         with self._lock:

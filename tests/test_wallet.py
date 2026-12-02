@@ -465,3 +465,268 @@ def test_openapi_and_docs_available(client):
     # Examples are embedded for Swagger "Try it out".
     schema = spec["components"]["schemas"]["WithdrawalCreate"]
     assert "examples" in schema
+
+
+# ---------------------------------------------------------------------------
+# delta storage: per-bump writes scale with new coins only
+# ---------------------------------------------------------------------------
+def _table_count(client, table: str) -> int:
+    return client.app.state.store._conn.execute(
+        f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+
+
+class TestDeltaInputStorage:
+    def _chain_with_topups(self, client):
+        add_utxo(client, "aa", 0, 10_000)
+        add_utxo(client, "bb", 1, 5_000)
+        add_utxo(client, "cc", 2, 7_000)
+        v1 = withdraw(client, [1], 7_000, 1_000).json()
+        v2 = bump(client, v1["id"], 2_500, floor=2_000, topup=2).json()
+        v3 = bump(client, v2["id"], 3_000, floor=2_800, topup=3,
+                  change_address="bcrt1qchange").json()
+        return v1, v2, v3
+
+    def test_stored_rows_tracker_only_introduced_inputs(self, client):
+        v1, v2, v3 = self._chain_with_topups(client)
+        # One row per introduction: v1 base coin, v2 top-up, v3 top-up.
+        assert _table_count(client, "withdrawal_inputs") == 3
+        stored = client.app.state.store._conn.execute(
+            "SELECT withdrawal_id, utxo_id, role FROM withdrawal_inputs "
+            "ORDER BY withdrawal_id, utxo_id").fetchall()
+        by_version = {row["withdrawal_id"]: (row["utxo_id"], row["role"])
+                      for row in stored}
+        assert by_version[v1["id"]] == (1, "base")
+        assert by_version[v2["id"]] == (2, "topup")
+        assert by_version[v3["id"]] == (3, "topup")
+
+    def test_no_topup_bump_adds_zero_input_and_reservation_rows(self, client):
+        add_utxo(client, "aa", 0, 10_000)
+        v1 = withdraw(client, [1], 7_000, 1_000).json()
+        inputs_before = _table_count(client, "withdrawal_inputs")
+        reservations_before = _table_count(client, "withdrawal_reservations")
+        wid = v1["id"]
+        for k in range(1, 8):
+            r = bump(client, wid, 1_000 + k * 100)
+            assert r.status_code == 200, r.text
+            wid = r.json()["id"]
+        assert _table_count(client, "withdrawal_inputs") == inputs_before
+        assert _table_count(client, "withdrawal_reservations") == reservations_before
+        # One withdrawal row + one ledger row per bump is the fixed overhead.
+        assert _table_count(client, "withdrawals") == 8
+        assert _table_count(client, "ledger") == 9
+
+    def test_topup_is_topup_in_introducing_version_and_base_after(self, client):
+        _, v2, v3 = self._chain_with_topups(client)
+        # Effective view: coin 2 topped up at v2, inherited as base at v3.
+        roles_v2 = {i["utxo_id"]: i["role"] for i in v2["inputs"]}
+        assert roles_v2 == {1: "base", 2: "topup"}
+        v3_fresh = client.get(f"/api/withdrawals/{v3['id']}").json()
+        roles_v3 = {i["utxo_id"]: i["role"] for i in v3_fresh["inputs"]}
+        assert roles_v3 == {1: "base", 2: "base", 3: "topup"}
+        # Output ordering preserved: top-up first, then base by utxo id.
+        assert [(i["utxo_id"], i["role"]) for i in v3_fresh["inputs"]] == [
+            (3, "topup"), (1, "base"), (2, "base")]
+        assert v3_fresh["total_input_sats"] == 22_000
+
+    def test_every_version_resolves_full_input_set_directly(self, client):
+        v1, v2, v3 = self._chain_with_topups(client)
+        assert [i["utxo_id"] for i in
+                client.get(f"/api/withdrawals/{v1['id']}").json()["inputs"]] == [1]
+        assert sorted(i["utxo_id"] for i in
+                      client.get(f"/api/withdrawals/{v2['id']}").json()["inputs"]) == [1, 2]
+        assert sorted(i["utxo_id"] for i in
+                      client.get(f"/api/withdrawals/{v3['id']}").json()["inputs"]) == [1, 2, 3]
+
+    def test_bump_ledger_entries_do_not_repeat_inherited_ids(self, client):
+        v1, _, _ = self._chain_with_topups(client)
+        entries = client.get("/api/ledger").json()
+        bumped = [e for e in entries if e["op"] == "withdrawal_bumped"]
+        # Bump journal entries stay compact: no inherited base ids, same shape.
+        for e in bumped:
+            assert e["detail"]["base_input_utxo_ids"] == []
+        assert [e["detail"]["topup_utxo_id"] for e in bumped] == [2, 3]
+        # The v1 creation entry still carries every original input id.
+        created = next(e for e in entries if e["op"] == "withdrawal_created")
+        assert created["detail"]["input_utxo_ids"] == [1]
+        assert created["root_id"] == v1["root_id"]
+        # after_seq paging keeps the original format and order.
+        page = client.get("/api/ledger", params={"after_seq": 4}).json()
+        assert [e["seq"] for e in page] == [5, 6]
+        assert all(set(e) == {"seq", "op", "root_id", "withdrawal_id",
+                              "detail", "created_at"} for e in page)
+
+    def test_failed_bump_writes_no_version_reservation_or_journal(self, client):
+        add_utxo(client, "aa", 0, 10_000)
+        add_utxo(client, "bb", 1, 5_000)
+        v1 = withdraw(client, [1], 7_000, 1_000).json()
+        counts = {t: _table_count(client, t) for t in
+                  ("withdrawals", "withdrawal_inputs",
+                   "withdrawal_reservations", "ledger")}
+        r = bump(client, v1["id"], 2_000, topup=2, to_address="evil")
+        assert r.status_code == 400
+        for table, n in counts.items():
+            assert _table_count(client, table) == n
+        assert client.get("/api/utxos/2").json()["status"] == "available"
+
+
+# ---------------------------------------------------------------------------
+# legacy (full-copy) volume migration
+# ---------------------------------------------------------------------------
+LEGACY_SCHEMA = """
+CREATE TABLE utxos (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    txid TEXT NOT NULL, vout INTEGER NOT NULL, amount_sats INTEGER NOT NULL,
+    address TEXT NOT NULL,
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+    UNIQUE (txid, vout));
+CREATE TABLE withdrawals (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    id TEXT NOT NULL UNIQUE, root_id TEXT NOT NULL, version INTEGER NOT NULL,
+    to_address TEXT NOT NULL, to_amount_sats INTEGER NOT NULL,
+    fee_sats INTEGER NOT NULL, change_sats INTEGER NOT NULL,
+    change_address TEXT, prev_withdrawal_id TEXT,
+    fee_floor_sats INTEGER NOT NULL DEFAULT 0,
+    merged_dust_sats INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL CHECK (status IN ('pending','confirmed','superseded')),
+    confirm_txid TEXT, confirmed_at TEXT,
+    released_utxo_ids TEXT NOT NULL DEFAULT '[]',
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+    UNIQUE (root_id, version), CHECK (change_sats = 0 OR change_sats >= 3));
+CREATE UNIQUE INDEX idx_withdrawals_confirm_txid
+    ON withdrawals (confirm_txid) WHERE confirm_txid IS NOT NULL;
+CREATE TABLE withdrawal_inputs (
+    withdrawal_id TEXT NOT NULL REFERENCES withdrawals(id),
+    utxo_id INTEGER NOT NULL REFERENCES utxos(id),
+    role TEXT NOT NULL CHECK (role IN ('base','topup')),
+    amount_sats INTEGER NOT NULL,
+    PRIMARY KEY (withdrawal_id, utxo_id));
+CREATE INDEX idx_withdrawal_inputs_utxo ON withdrawal_inputs (utxo_id);
+CREATE TABLE withdrawal_reservations (
+    utxo_id INTEGER PRIMARY KEY REFERENCES utxos(id), root_id TEXT NOT NULL,
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')));
+CREATE INDEX idx_reservations_root ON withdrawal_reservations (root_id);
+CREATE TABLE spends (
+    utxo_id INTEGER PRIMARY KEY REFERENCES utxos(id),
+    withdrawal_id TEXT NOT NULL REFERENCES withdrawals(id),
+    spent_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')));
+CREATE TABLE change_outputs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    withdrawal_id TEXT NOT NULL REFERENCES withdrawals(id),
+    change_index INTEGER NOT NULL, address TEXT NOT NULL,
+    amount_sats INTEGER NOT NULL, utxo_id INTEGER NOT NULL REFERENCES utxos(id),
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+    UNIQUE (withdrawal_id));
+CREATE TABLE ledger (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT, op TEXT NOT NULL, root_id TEXT,
+    withdrawal_id TEXT, detail TEXT NOT NULL,
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')));
+"""
+
+
+def _build_legacy_db(path, n_versions=3):
+    """Reproduce the pre-delta layout: every version copies every input."""
+    import uuid
+
+    conn = sqlite3.connect(path)
+    conn.executescript(LEGACY_SCHEMA)
+    now = "2026-12-01T00:00:00.000Z"
+    ids = []
+    for k in range(n_versions):
+        cur = conn.execute(
+            "INSERT INTO utxos (txid, vout, amount_sats, address, created_at) "
+            "VALUES (?, 0, 10000, 'bcrt1qwallet', ?)",
+            (f"{k:02x}" * 32, now))
+        ids.append(cur.lastrowid)
+    root = uuid.uuid4().hex
+    prev = None
+    wids = []
+    for ver in range(1, n_versions + 1):
+        wid = uuid.uuid4().hex
+        fee = 1_000 + ver * 100
+        total = 10_000 * ver
+        change = total - 7_000 - fee
+        conn.execute(
+            "INSERT INTO withdrawals (id, root_id, version, to_address,"
+            " to_amount_sats, fee_sats, change_sats, change_address,"
+            " prev_withdrawal_id, fee_floor_sats, merged_dust_sats, status,"
+            " created_at) VALUES (?,?,?, 'bcrt1qrecipient', 7000, ?,?,"
+            " 'bcrt1qchange', ?, 0, 0, 'pending', ?)",
+            (wid, root, ver, fee, change, prev, now))
+        for idx, utxo_id in enumerate(ids[:ver]):
+            role = "topup" if idx == ver - 1 and ver > 1 else "base"
+            conn.execute(
+                "INSERT INTO withdrawal_inputs (withdrawal_id, utxo_id, role,"
+                " amount_sats) VALUES (?,?,?,10000)", (wid, utxo_id, role))
+            conn.execute(
+                "INSERT OR IGNORE INTO withdrawal_reservations (utxo_id, root_id,"
+                " created_at) VALUES (?,?,?)", (utxo_id, root, now))
+        conn.execute(
+            "INSERT INTO ledger (op, root_id, withdrawal_id, detail, created_at) "
+            "VALUES (?,?,?,?,?)",
+            ("withdrawal_created" if ver == 1 else "withdrawal_bumped",
+             root, wid, "{}", now))
+        if prev is not None:
+            conn.execute(
+                "UPDATE withdrawals SET status='superseded' WHERE id=?", (prev,))
+        wids.append(wid)
+        prev = wid
+    conn.commit()
+    conn.close()
+    return root, wids, ids
+
+
+class TestLegacyVolumeMigration:
+    def test_full_copy_volume_opens_and_normalises(self, tmp_path):
+        db = tmp_path / "legacy.db"
+        root, wids, ids = _build_legacy_db(str(db))
+        with TestClient(create_app(db)) as c:
+            store = c.app.state.store
+            assert store._conn.execute(
+                "PRAGMA user_version").fetchone()[0] == 1
+            # 1 + 2 + 3 full copies collapse to one row per introduced coin.
+            assert _table_count(c, "withdrawal_inputs") == 3
+            root_resp = c.get(f"/api/roots/{root}").json()
+            assert root_resp["reserved_utxo_ids"] == ids
+            latest = c.get(f"/api/withdrawals/{wids[-1]}").json()
+            assert sorted(i["utxo_id"] for i in latest["inputs"]) == ids
+            assert [i["role"] for i in latest["inputs"]
+                    if i["utxo_id"] == ids[-1]] == ["topup"]
+            assert all(i["role"] == "base" for i in latest["inputs"]
+                       if i["utxo_id"] != ids[-1])
+
+    def test_migrated_volume_old_version_confirm_release_replay(self, tmp_path):
+        db = tmp_path / "legacy.db"
+        _root, wids, ids = _build_legacy_db(str(db))
+        with TestClient(create_app(db)) as c:
+            # Confirm the oldest version on the migrated volume.
+            r = c.post(f"/api/withdrawals/{wids[0]}/confirm",
+                       json={"txid": "dd" * 32})
+            assert r.status_code == 200, r.text
+            res = r.json()
+            assert res["confirmation"]["spent_utxo_ids"] == [ids[0]]
+            assert res["confirmation"]["released_utxo_ids"] == ids[1:]
+            replay = c.post(f"/api/withdrawals/{wids[0]}/confirm",
+                            json={"txid": "dd" * 32})
+            assert replay.json() == res
+            # Released coins remain historically attributable and are reusable.
+            freed = c.get(f"/api/utxos/{ids[1]}").json()
+            assert freed["status"] == "available"
+            hist = c.get(f"/api/withdrawals/{wids[-1]}").json()
+            assert len(hist["inputs"]) == 3
+            reuse = withdraw(c, [ids[1]], 8_000, 1_000)
+            assert reuse.status_code == 201, reuse.text
+
+    def test_migration_is_idempotent_across_restarts(self, tmp_path):
+        db = tmp_path / "legacy.db"
+        _build_legacy_db(str(db))
+        with TestClient(create_app(db)) as c:
+            assert _table_count(c, "withdrawal_inputs") == 3
+        with TestClient(create_app(db)) as c:
+            assert c.app.state.store._conn.execute(
+                "PRAGMA user_version").fetchone()[0] == 1
+            assert _table_count(c, "withdrawal_inputs") == 3
+            ledger = c.get("/api/ledger").json()
+            assert [e["op"] for e in ledger] == [
+                "withdrawal_created", "withdrawal_bumped", "withdrawal_bumped"]
+            assert [e["seq"] for e in ledger] == [1, 2, 3]
+

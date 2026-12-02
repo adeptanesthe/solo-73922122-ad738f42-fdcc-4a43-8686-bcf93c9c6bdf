@@ -24,6 +24,23 @@ from .schemas import (
 
 DUST_THRESHOLD = 3  # change must be 0 or >= 3 sats
 
+# Recursive walk of a root's version chain from one version id down to v1.
+# Joining ``withdrawal_inputs`` against it yields the version's effective
+# input set straight from the delta rows -- no application-level re-query per
+# version.  Used by reads, bumps and confirmations.
+_VERSION_CHAIN_SQL = """
+WITH RECURSIVE chain(root_id, version, id) AS (
+    SELECT root_id, version, id
+      FROM withdrawals
+     WHERE id = ?
+    UNION ALL
+    SELECT w.root_id, w.version, w.id
+      FROM withdrawals w
+      JOIN chain c ON w.root_id = c.root_id
+                  AND w.version = c.version - 1
+)
+"""
+
 
 class ApiError(Exception):
     def __init__(self, status_code: int, code: str, message: str) -> None:
@@ -83,17 +100,53 @@ class WalletService:
             (withdrawal_id,),
         ).fetchone()
 
-    def _withdrawal_out(self, conn: sqlite3.Connection, row: sqlite3.Row) -> WithdrawalOut:
-        inputs = conn.execute(
-            """
-            SELECT wi.utxo_id, wi.role, wi.amount_sats, u.txid, u.vout
-              FROM withdrawal_inputs wi
+    @staticmethod
+    def _version_inputs(conn: sqlite3.Connection, withdrawal_id: str
+                        ) -> list[sqlite3.Row]:
+        """Return the *effective* input set of a version in output order.
+
+        ``withdrawal_inputs`` holds one row per input introduction (v1 inputs
+        and per-bump top-ups); this single recursive CTE walks the version
+        chain once and returns every coin the version can spend, so reads and
+        confirmations never re-query version by version.  A coin is ``topup``
+        only in the version that actually introduced it; every inherited coin
+        -- including a top-up made by an earlier version -- is presented as
+        ``base``.  Ordering matches the legacy full-copy layout: top-ups first,
+        then ``base`` coins by ascending ``utxo_id`` (SQLite sorts the text
+        roles so ``'topup'`` precedes ``'base'``).
+        """
+        return conn.execute(
+            _VERSION_CHAIN_SQL
+            + """
+            SELECT wi.utxo_id, wi.amount_sats, u.txid, u.vout,
+                   CASE WHEN wi.withdrawal_id = ? THEN wi.role
+                        ELSE 'base' END AS role
+              FROM chain c
+              JOIN withdrawal_inputs wi ON wi.withdrawal_id = c.id
               JOIN utxos u ON u.id = wi.utxo_id
-             WHERE wi.withdrawal_id = ?
-             ORDER BY wi.role DESC, wi.utxo_id
+             ORDER BY role DESC, wi.utxo_id
             """,
-            (row["id"],),
+            (withdrawal_id, withdrawal_id),
         ).fetchall()
+
+    @staticmethod
+    def _version_input_ids(conn: sqlite3.Connection, withdrawal_id: str
+                           ) -> list[int]:
+        """Effective input ids of a version, ascending (spend/release order)."""
+        rows = conn.execute(
+            _VERSION_CHAIN_SQL
+            + """
+            SELECT wi.utxo_id
+              FROM chain c
+              JOIN withdrawal_inputs wi ON wi.withdrawal_id = c.id
+             ORDER BY wi.utxo_id
+            """,
+            (withdrawal_id,),
+        ).fetchall()
+        return [int(r["utxo_id"]) for r in rows]
+
+    def _withdrawal_out(self, conn: sqlite3.Connection, row: sqlite3.Row) -> WithdrawalOut:
+        inputs = self._version_inputs(conn, row["id"])
         nxt = conn.execute(
             "SELECT id, status FROM withdrawals WHERE root_id = ? AND version > ? "
             "ORDER BY version LIMIT 1",
@@ -411,13 +464,20 @@ class WalletService:
                     f"{body.fee_floor_sats} sats",
                 )
 
-            base = conn.execute(
-                "SELECT wi.utxo_id, wi.amount_sats FROM withdrawal_inputs wi "
-                "WHERE wi.withdrawal_id = ? ORDER BY wi.utxo_id",
+            # The effective input set is resolved through the version chain,
+            # in one recursive query, instead of being copied row by row.
+            base_rows = conn.execute(
+                _VERSION_CHAIN_SQL
+                + """
+                SELECT wi.utxo_id, wi.amount_sats
+                  FROM chain c
+                  JOIN withdrawal_inputs wi ON wi.withdrawal_id = c.id
+                 ORDER BY wi.utxo_id
+                """,
                 (prev["id"],),
             ).fetchall()
-            base_ids = [int(r["utxo_id"]) for r in base]
-            total = sum(int(r["amount_sats"]) for r in base)
+            base_ids = [int(r["utxo_id"]) for r in base_rows]
+            total = sum(int(r["amount_sats"]) for r in base_rows)
 
             topup_id: int | None = None
             if body.topup_utxo_id is not None:
@@ -468,27 +528,17 @@ class WalletService:
                     body.fee_floor_sats, merged, now,
                 ),
             )
-            # Base inputs are carried over unchanged; reservation root is the
-            # same, so this is a no-op for them but keeps the invariant tidy.
-            for utxo_id in base_ids:
-                amount = conn.execute(
-                    "SELECT amount_sats FROM utxos WHERE id = ?", (utxo_id,)
-                ).fetchone()["amount_sats"]
-                conn.execute(
-                    "INSERT INTO withdrawal_inputs "
-                    "(withdrawal_id, utxo_id, role, amount_sats) VALUES (?, ?, 'base', ?)",
-                    (new_id, utxo_id, amount),
-                )
-                conn.execute(
-                    "INSERT OR IGNORE INTO withdrawal_reservations "
-                    "(utxo_id, root_id, created_at) VALUES (?, ?, ?)",
-                    (utxo_id, prev["root_id"], now),
-                )
+            # Delta write: the new version stores only the coin it introduces.
+            # Inherited inputs stay in their introducing version's rows and are
+            # reached via the version chain; their reservation already belongs
+            # to this root, so nothing is rewritten for them.  A no-top-up bump
+            # therefore adds zero input/reservation rows -- its whole footprint
+            # is the fixed single-version overhead (withdrawal + ledger rows).
             if topup_id is not None:
                 conn.execute(
                     "INSERT INTO withdrawal_inputs "
                     "(withdrawal_id, utxo_id, role, amount_sats) VALUES (?, ?, 'topup', ?)",
-                    (new_id, topup_id, total - sum(int(r["amount_sats"]) for r in base)),
+                    (new_id, topup_id, int(topup["amount_sats"])),
                 )
                 conn.execute(
                     "INSERT INTO withdrawal_reservations (utxo_id, root_id, created_at) "
@@ -510,7 +560,11 @@ class WalletService:
                     "fee_floor_sats": body.fee_floor_sats,
                     "change_sats": change,
                     "merged_dust_sats": merged,
-                    "base_input_utxo_ids": base_ids,
+                    # Delta ledger: only inputs *introduced* by this version are
+                    # recorded.  Bumps never introduce base coins (v1 does, in
+                    # withdrawal_created), so this stays an empty list and the
+                    # entry size is fixed however large the root's input set is.
+                    "base_input_utxo_ids": [],
                     "topup_utxo_id": topup_id,
                     "total_input_sats": total,
                 },
@@ -579,14 +633,8 @@ class WalletService:
                     f"txid {body.txid} already identifies an existing UTXO",
                 )
 
-            inputs = conn.execute(
-                "SELECT wi.utxo_id, wi.amount_sats FROM withdrawal_inputs wi "
-                "WHERE wi.withdrawal_id = ? ORDER BY wi.utxo_id",
-                (w["id"],),
-            ).fetchall()
-            spent_ids: list[int] = []
-            for r in inputs:
-                utxo_id = int(r["utxo_id"])
+            spent_ids = self._version_input_ids(conn, w["id"])
+            for utxo_id in spent_ids:
                 existing = conn.execute(
                     "SELECT withdrawal_id FROM spends WHERE utxo_id = ?", (utxo_id,)
                 ).fetchone()
@@ -596,7 +644,6 @@ class WalletService:
                         f"UTXO {utxo_id} was already spent by withdrawal "
                         f"{existing['withdrawal_id']}",
                     )
-                spent_ids.append(utxo_id)
 
             reserved = conn.execute(
                 "SELECT utxo_id FROM withdrawal_reservations WHERE root_id = ?",
@@ -686,11 +733,7 @@ class WalletService:
 
     def _replay_confirmation(self, conn: sqlite3.Connection,
                              w: sqlite3.Row) -> ConfirmResult:
-        inputs = conn.execute(
-            "SELECT utxo_id FROM withdrawal_inputs WHERE withdrawal_id = ? "
-            "ORDER BY utxo_id",
-            (w["id"],),
-        ).fetchall()
+        spent_ids = self._version_input_ids(conn, w["id"])
         change = self._change_utxo(conn, w["id"])
         released = json.loads(w["released_utxo_ids"] or "[]")
         superseded = [
@@ -705,7 +748,7 @@ class WalletService:
             confirmation=ConfirmationOut(
                 txid=w["confirm_txid"],
                 confirmed_at=w["confirmed_at"],
-                spent_utxo_ids=[int(r["utxo_id"]) for r in inputs],
+                spent_utxo_ids=spent_ids,
                 change_utxo=(
                     ChangeUtxoOut(
                         utxo_id=change["utxo_id"], txid=change["txid"],
